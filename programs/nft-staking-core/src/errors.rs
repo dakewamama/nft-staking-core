@@ -6,6 +6,8 @@ pub enum StakingError {
     InvalidOwner,
     #[msg("Invalid update authority")]
     InvalidAuthority,
+    #[msg("NFT asset key mismatch")]
+    InvalidAsset,
     #[msg("NFT already staked")]
     AlreadyStaked,
     #[msg("NFT not staked")]
@@ -14,6 +16,10 @@ pub enum StakingError {
     InvalidTimestamp,
     #[msg("NFT freeze period not elapsed")]
     FreezePeriodNotElapsed,
-    #[msg("Overflow")]
+    #[msg("No rewards accrued yet")]
+    NoRewardsToClaim,
+    #[msg("Invalid collection total_staked attribute")]
+    InvalidTotalStaked,
+    #[msg("Arithmetic overflow or underflow")]
     Overflow,
 }

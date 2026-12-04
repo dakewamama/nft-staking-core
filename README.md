@@ -1,110 +1,63 @@
-# NFT Staking Core
+# NFT Staking Core (`nft-staking-core`)
 
-This program implements an NFT staking contract built with Anchor, leveraging the Metaplex Core plugins `Attribute` and `FreezeDelegate`. This example showcases how to manage staking data directly on the asset, without storing it in PDAs.
-
----
-
-## How it works
-
-The program allows users to stake their Core NFTs in a non-custodial way and for a configurable minimum period. When unstaking, rewards are calculated based on how long the NFT was staked and minted to the user's token account.
-
-The staking state is stored directly on the NFT using the **Attribute Plugin**, and the NFT is locked using the **FreezeDelegate Plugin**.
+Non-custodial Metaplex Core (`mpl-core`) NFT staking program built with Anchor, implementing Task 1 (Mandatory Core Plugins): `FreezeDelegate` + `BurnDelegate` staking, reward claiming without unstaking, burn-to-earn, and collection-level staking stats via the `Attributes` plugin.
 
 ---
 
-## Plugins
+## Architecture & State
 
-### FreezeDelegate Plugin
+### PDAs
 
-The **FreezeDelegate Plugin** is an **owner-managed plugin** that allows a delegate to freeze and thaw an asset. While frozen, the asset cannot be transferred. Freezing is as simple as toggling a boolean in the plugin data.
-
-When staking, the plugin is added (or updated if it already exists from a previous stake cycle) and the asset is frozen. On unstake, the asset is unfreezed.
-
-### Attribute Plugin
-
-The **Attribute Plugin** is an **authority-managed plugin** that stores key-value pairs directly on the asset, on-chain. This allows programs to read and write traits without touching off-chain metadata.
-
-This program uses two attributes on each NFT:
-- `staked` — `"true"` when the NFT is currently staked, `"false"` otherwise
-- `staked_at` — the Unix timestamp when the NFT was staked (reset to `"0"` on unstake)
-
----
-
-## Program State
-
-The `Config` account is a PDA scoped to each collection and holds the staking configuration:
-
-```rust
-#[account]
-pub struct Config {
-    pub points_per_stake: u32,  // reward tokens earned per day
-    pub freeze_period: u8,      // minimum days before unstaking is allowed
-    pub rewards_bump: u8,
-    pub config_bump: u8,
-}
-```
-
-The `Config` account also acts as the mint authority for the rewards token, which is a separate SPL token mint derived as a PDA from the config.
+| Account | Seeds | Description |
+|---|---|---|
+| `update_authority` | `["update_authority", collection]` | Program authority PDA for the Core collection and plugin delegate authority (`FreezeDelegate`, `BurnDelegate`, `Attributes`). |
+| `config` | `["config", collection]` | Stores `points_per_stake` (reward base units/sec), `freeze_period` (minimum seconds before unstake), `burn_bonus` (one-time burn reward), and PDA bumps; also acts as mint authority for `rewards_mint`. |
+| `rewards_mint` | `["rewards", config]` | SPL reward token mint (6 decimals). |
+| `stake_account` | `["stake", collection, nft]` | Per-staked-NFT `StakeAccount` PDA storing `owner`, `asset`, `collection`, `staked_at`, and `bump`. Closed back to the user on `unstake` or `burn_staked_nft`. |
 
 ---
 
 ## Instructions
 
-### `create_collection`
-
-Creates a new Metaplex Core collection. The update authority is a PDA derived from the collection key, so the program is the sole authority over NFTs in the collection.
-
-### `mint_nft`
-
-Mints a new Core NFT into the collection. The update authority is the collection, ensuring the program can manage plugins.
-
-### `initialize_config`
-
-Sets up the staking configuration for a collection. Initializes the `Config` account and the rewards token mint. Only needs to be called once per collection.
-
-### `stake`
-
-Stakes an NFT from the collection.
-
-- Verifies the user is the owner of the NFT and that the NFT belongs to the collection
-- Adds (or updates) the Attribute Plugin with `staked = true` and `staked_at = <current timestamp>`
-- Adds the FreezeDelegate Plugin if this is the first time staking; otherwise updates the existing one
-
-### `unstake`
-
-Unstakes the NFT and mints rewards to the user.
-
-- Validates the NFT is currently staked
-- Checks that the minimum freeze period has elapsed
-- Calculates the number of full days staked and mints `days * points_per_stake` reward tokens to the user's ATA
-- Resets the staking attributes (`staked = false`, `staked_at = 0`)
-- Thaws the asset (FreezeDelegate plugin stays on the asset with `false` state)
+1. **`create_collection(name, uri)`**
+   Creates a Metaplex Core collection owned by the program's `update_authority` PDA and initializes the collection-level `Attributes` plugin with `"total_staked" = "0"`.
+2. **`mint_nft(name, uri)`**
+   Mints a Metaplex Core Asset into the collection with the caller as owner.
+3. **`initialize_config(points_per_stake, freeze_period, burn_bonus)`**
+   Initializes the collection's staking `Config` PDA and SPL `rewards_mint`.
+4. **`stake()`**
+   - Creates the `StakeAccount` PDA recording `staked_at = Clock::get()?.unix_timestamp`.
+   - Sets asset `Attributes` (`staked = "true"`, `staked_at`).
+   - Attaches both `BurnDelegate` and `FreezeDelegate { frozen: true }` with the program's `update_authority` PDA as plugin authority.
+   - Reads collection `Attributes` via `mpl_core::fetch_plugin::<BaseCollectionV1, Attributes>` and increments `"total_staked"` via `UpdateCollectionPluginV1CpiBuilder`.
+5. **`claim_rewards()`**
+   - Calculates accrued SPL rewards from `Clock::get()?.unix_timestamp - stake_account.staked_at`.
+   - Mints reward tokens to the user's ATA, resets `stake_account.staked_at` (and asset `staked_at`), and keeps the NFT frozen (`FreezeDelegate` untouched) and `StakeAccount` open.
+6. **`burn_staked_nft()`**
+   - Thaws `FreezeDelegate` (`frozen: false`) via `UpdatePluginV1CpiBuilder` signed by `update_authority` PDA.
+   - Permanently burns the staked NFT via `BurnV1CpiBuilder` signed by `update_authority` PDA (using `BurnDelegate`).
+   - Mints the one-time `burn_bonus` SPL reward to the user's ATA.
+   - Decrements `"total_staked"` on the collection and closes `StakeAccount` back to the user.
+7. **`unstake()`**
+   - Verifies `freeze_period` has elapsed since `stake_account.staked_at`.
+   - Resets asset `Attributes`, thaws `FreezeDelegate` (`frozen: false`), revokes `BurnDelegate`, decrements `"total_staked"` on the collection, mints accrued rewards to the user's ATA, and closes `StakeAccount` back to the user.
 
 ---
 
-## Architecture walkthrough
+## Setup & Running Tests
 
-### Account constraints
+### Prerequisites
 
-The `Stake` and `Unstake` contexts both verify:
-- The NFT's `owner` matches the signer
-- The NFT's `update_authority` is the collection
-- The collection's `update_authority` is the program's PDA
+- Rust toolchain (`1.89.0` per `rust-toolchain.toml`)
+- Solana / Agave CLI (`solana-test-validator`, `cargo-build-sbf`)
+- Anchor CLI `0.32.1`
+- Node.js & Yarn
 
-### PDA structure
+### Install Dependencies & Run Tests
 
-| Account | Seeds |
-|---|---|
-| Update Authority | `["update_authority", collection]` |
-| Config | `["config", collection]` |
-| Rewards Mint | `["rewards", config]` |
+`Anchor.toml` loads the Metaplex Core program (`CoREENxT6tW1HoK8ypY1SxRMZTcVPm7R94rH4PZNhX7d`) directly from `tests/fixtures/mpl_core.so` at localnet genesis so `anchor test` runs deterministically without external RPC dependencies.
 
----
-
-## Dependencies
-
-```toml
-anchor-lang = "0.32.1"
-anchor-spl = "0.32.1"
-mpl-core = { version = "0.11.1", features = ["anchor"] }
+```bash
+yarn install
+anchor test
 ```
